@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
+from functools import partial
+from numbers import Real
 from typing import TYPE_CHECKING, overload
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
+from scipy.integrate import quad
+from scipy.special import gammainc, gammaincc
 
 if TYPE_CHECKING:
     from pytensor.tensor import TensorVariable
@@ -68,6 +73,92 @@ class Delay:
         normalized_vec = probabilities_vec / total_mass
         object.__setattr__(self, "first_lag", first_lag)
         object.__setattr__(self, "_pmf_bytes", normalized_vec.tobytes())
+
+    @classmethod
+    def from_shifted_gamma(
+        cls,
+        *,
+        first_lag: int | np.integer,
+        mean: float,
+        sd: float,
+        last_lag: int | np.integer,
+    ) -> tuple[Delay, float]:
+        """Discretize a shifted gamma duration into calendar days.
+
+        The first event occurs uniformly within its day, independently of
+        the duration. The lag counts calendar days between the two events.
+
+        Parameters
+        ----------
+        first_lag : int
+            Nonnegative shift in days, also the first possible lag.
+        mean : float
+            Finite mean duration in days, including and exceeding the shift.
+        sd : float
+            Positive finite standard deviation of the duration in days.
+        last_lag : int
+            Last lag to keep, inclusive, at least first_lag.
+
+        Returns
+        -------
+        Delay
+            Distribution conditional on a lag of at most last_lag days,
+            with one probability per day from first_lag through last_lag.
+        float
+            Unconditional probability that the lag exceeds last_lag.
+        """
+        # NumPy treats durations as integers, even for nanosecond units.
+        if isinstance(first_lag, np.timedelta64) or isinstance(
+            last_lag, np.timedelta64
+        ):
+            raise TypeError("Provide first_lag and last_lag as integer counts of days.")
+        first_lag = _require_integer_lag(lag=first_lag, name="first_lag")
+        last_lag = _require_integer_lag(lag=last_lag, name="last_lag")
+        if first_lag < 0:
+            raise ValueError("Use a nonnegative first_lag.")
+        if last_lag < first_lag:
+            raise ValueError("Choose last_lag at least as large as first_lag.")
+        mean = _finite_duration(value=mean, name="mean")
+        sd = _finite_duration(value=sd, name="sd")
+        if mean <= first_lag:
+            raise ValueError("Use a mean greater than first_lag.")
+        if sd <= 0:
+            raise ValueError("Use a positive sd.")
+
+        unshifted_mean = mean - first_lag
+        # Form ratios first so squaring a large or small sd cannot overflow
+        # or underflow when the final parameters are representable.
+        ratio = unshifted_mean / sd
+        shape = ratio * ratio
+        scale = sd / ratio if ratio else math.inf
+        # The first moment also needs shape + 1, which must be distinct
+        # from shape and exactly one step higher for large integers.
+        if not (0 < shape < 2**53 and 0 < scale < math.inf):
+            raise ValueError(
+                "Choose mean and sd giving representable gamma parameters."
+            )
+
+        raw_vec, removed_mass = _gamma_masses(
+            n_lags=last_lag - first_lag + 1,
+            unshifted_mean=unshifted_mean,
+            sd=sd,
+            shape=shape,
+            scale=scale,
+        )
+        retained_mass = float(raw_vec.sum())
+        # Use the same total tolerance as the daily constructor. A subnormal
+        # retained total can lose most of its precision before normalization.
+        if (
+            not np.all(np.isfinite(raw_vec) & (raw_vec >= 0))
+            or retained_mass < np.finfo(float).tiny
+            or not 0 <= removed_mass <= 1
+            or abs(retained_mass + removed_mass - 1) > 1e-12
+        ):
+            raise ValueError(
+                "Choose mean, sd and last_lag that retain a reliably "
+                "representable positive probability."
+            )
+        return cls(first_lag=first_lag, pmf_vec=raw_vec / retained_mass), removed_mass
 
     @property
     def pmf_vec(self) -> NDArray[np.float64]:
@@ -189,3 +280,144 @@ def _require_integer_lag(*, lag: int | np.integer, name: str) -> int:
     ):
         raise TypeError(f"Provide {name} as an integer number of days.")
     return int(lag)
+
+
+def _finite_duration(*, value: float, name: str) -> float:
+    if isinstance(value, (bool, np.timedelta64)) or not isinstance(value, Real):
+        raise TypeError(f"Provide {name} as a real number of days.")
+    try:
+        duration = float(value)
+    except OverflowError as error:
+        raise ValueError(f"Provide a finite {name} in days.") from error
+    if not math.isfinite(duration):
+        raise ValueError(f"Provide a finite {name} in days.")
+    return duration
+
+
+def _gamma_masses(
+    *, n_lags: int, unshifted_mean: float, sd: float, shape: float, scale: float
+) -> tuple[NDArray[np.float64], float]:
+    # At large shapes even positive lower-tail CDFs can be inaccurate.
+    # At 100 standard deviations from zero we can safely integrate over
+    # a bounded range around the mean, far from the support boundary.
+    if shape >= 10_000:
+        return _narrow_gamma_masses(n_lags=n_lags, unshifted_mean=unshifted_mean, sd=sd)
+
+    # Split each interval [j, j+1) between lags j and j+1 using the
+    # triangular weights in docs/specs/continuous-delays.md. Multiplying
+    # the density by x raises the shape by one and scales it by the mean.
+    edge_vec = np.arange(n_lags + 1, dtype=np.float64)
+    with np.errstate(over="ignore"):
+        scaled_vec = edge_vec / scale
+    interval_vec = _gamma_intervals(shape=shape, scaled_vec=scaled_vec)
+    moment_vec = unshifted_mean * _gamma_intervals(
+        shape=shape + 1, scaled_vec=scaled_vec
+    )
+    same_day_vec = edge_vec[1:] * interval_vec - moment_vec
+    next_day_vec = moment_vec - edge_vec[:-1] * interval_vec
+
+    # The two gamma functions can underflow at different points. Integrate
+    # the nonnegative weights directly if subtraction loses the sign or
+    # the interval probability has fallen below normal float64 precision.
+    unreliable_vec = (
+        (same_day_vec < 0)
+        | (next_day_vec < 0)
+        | ((interval_vec > 0) & (interval_vec < np.finfo(float).tiny))
+    )
+    survival = float(gammaincc(shape, scaled_vec[-1]))
+    for index in np.flatnonzero(unreliable_vec):
+        same_day_vec[index], next_day_vec[index] = _integrate_gamma_interval(
+            start=int(index), shape=shape, scale=scale
+        )
+    if unreliable_vec[-1] and survival == 0:
+        from scipy.stats import gamma
+
+        # The survival function itself may have underflowed early. Allow
+        # a few dozen units of rounding in the smallest float64 values.
+        survival, _ = quad(
+            lambda x: gamma.pdf(x, shape, scale=scale),
+            n_lags,
+            math.inf,
+            epsabs=32 * math.ulp(0.0),
+            epsrel=1e-10,
+        )
+
+    # The last interval can spill past the cutoff. Add the survival
+    # probability directly, even when the retained total rounds to one.
+    removed_mass = float(next_day_vec[-1] + survival)
+    same_day_vec[1:] += next_day_vec[:-1]
+    return same_day_vec, removed_mass
+
+
+def _narrow_gamma_masses(
+    *, n_lags: int, unshifted_mean: float, sd: float
+) -> tuple[NDArray[np.float64], float]:
+    # Integrate in standard deviations from the mean so even a peak much
+    # narrower than one day is resolved. For shape >= 10,000 the density
+    # at -40 and +50 is below float64 range and decreases beyond them.
+    ratio = unshifted_mean / sd
+    lower, upper = -40.0, 50.0
+
+    def density(z: float) -> float:
+        # Gamma density relative to its value at the mean. Here z is
+        # the standardized duration and u its fractional deviation.
+        # For small u expand log(1 + u) - u to avoid cancellation.
+        # The omitted terms inside the parentheses are below 2e-16.
+        u = z / ratio
+        if abs(u) < 0.001:
+            exponent = z * z * (-0.5 + u * (1 / 3 + u * (-0.25 + u * (1 / 5 - u / 6))))
+        else:
+            exponent = ratio * ratio * (math.log1p(u) - u)
+        return math.exp(exponent) / (1 + u)
+
+    # A fixed absolute tolerance could swamp a small retained probability.
+    integrate = partial(quad, epsabs=32 * math.ulp(0.0), epsrel=1e-11)
+    total, _ = integrate(density, lower, upper)
+    edge_vec = np.arange(n_lags + 1, dtype=np.float64) - unshifted_mean
+    with np.errstate(over="ignore"):
+        bounds_vec = np.clip(edge_vec / sd, lower, upper)
+
+    # Include an extra lag for the spill from the final interval.
+    masses_vec = np.zeros(n_lags + 1)
+    for index in np.flatnonzero(np.diff(bounds_vec) > 0):
+        start, stop = edge_vec[index : index + 2]
+        left, right = bounds_vec[index : index + 2]
+        same_day, _ = integrate(
+            lambda z, stop=stop: (stop - sd * z) * density(z), left, right
+        )
+        next_day, _ = integrate(
+            lambda z, start=start: (sd * z - start) * density(z), left, right
+        )
+        masses_vec[index] += same_day
+        masses_vec[index + 1] = next_day
+
+    masses_vec /= total
+    retained = float(masses_vec[:-1].sum())
+    if retained < 0.5:
+        return masses_vec[:-1], 1 - retained
+    survival, _ = integrate(density, bounds_vec[-1], upper)
+    return masses_vec[:-1], float(masses_vec[-1] + survival / total)
+
+
+def _gamma_intervals(
+    *, shape: float, scaled_vec: NDArray[np.float64]
+) -> NDArray[np.float64]:
+    # Difference survival probabilities once the CDF approaches one.
+    cdf_vec = gammainc(shape, scaled_vec)
+    survival_vec = gammaincc(shape, scaled_vec)
+    return np.where(cdf_vec[:-1] < 0.5, np.diff(cdf_vec), -np.diff(survival_vec))
+
+
+def _integrate_gamma_interval(
+    *, start: int, shape: float, scale: float
+) -> tuple[float, float]:
+    from scipy.stats import gamma
+
+    stop = start + 1
+    same_day, _ = quad(
+        lambda x: (stop - x) * gamma.pdf(x, shape, scale=scale), start, stop
+    )
+    next_day, _ = quad(
+        lambda x: (x - start) * gamma.pdf(x, shape, scale=scale), start, stop
+    )
+    return same_day, next_day

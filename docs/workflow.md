@@ -42,7 +42,8 @@ Each open issue has exactly one state label.
 ## Keeping progress real
 
 - **Limited work in progress.** At most three agent pull requests are open. At the limit, builders finish existing work instead of starting more.
-- **Waiting for a person.** Pull requests labeled `needs-decision` don't count toward that limit.
+- **Specifications are not held up.** At that limit, the Scientist may still open one specification, if no other specification pull request is open. One that waits for a person counts as open here.
+- **Waiting for a person.** A pull request is waiting if it or its linked issue is labeled `needs-decision`. It doesn't count toward that limit or stop agents from taking other work. Reviews, and fixes that don't depend on the answer, go on as usual.
 - **Milestone first.** At least three of every four merged changes serve the current milestone.
 - **Hard tasks first.** The Lead marks the riskiest ready issue as next. Builders take it unless it is blocked.
 - **Three attempts.** After three failed attempts, the issue becomes `blocked` with a note on what was tried.
@@ -86,7 +87,7 @@ Agents can merge changes to the math without a person, so these checks are requi
 
 ## Merging and releases
 
-Work reaches `main` only by pull request. A small GitHub workflow merges it once automated tests and the independent-review check pass and it has neither the `hold` nor the `needs-decision` label. Agents do not push to `main` directly.
+Work reaches `main` only by pull request. A small GitHub workflow merges it once automated tests and the independent-review check pass and it has neither the `hold` nor the `needs-decision` label. A `needs-decision` label on an open issue that it closes also stops the merge. Agents do not push to `main` directly.
 
 A person must approve:
 - every release. When the maintainer merges a pull request that raises the version, a workflow publishes it to PyPI, then creates the tag and the GitHub release. A merge by any other account doesn't publish;
